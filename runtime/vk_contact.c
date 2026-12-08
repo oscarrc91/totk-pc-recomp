@@ -186,6 +186,16 @@ int vk_contact_plan(const VkExec *ex, int pass, VkExecJob *j) {
                             lx / ll, ly / ll, lz / ll, 0.6f,
                             w, h, 1.0f / w, 1.0f / h,
                             0, 0, 0, 0}};
+    if (ssr) {
+        // Rows 0..2 are the same rigid view transform vk_fg_camera reads. Snapshot its
+        // inverse here: a replay worker must not reconstruct waves from a later camera.
+        for (int i = 0; i < 2; i++) {
+            int k = i * 2;
+            float *axis = j->water_axes[i];
+            axis[0] = u[k]; axis[1] = u[4 + k]; axis[2] = u[8 + k];
+            axis[3] = -(axis[0] * u[3] + axis[1] * u[7] + axis[2] * u[11]);
+        }
+    }
     return 1;
 }
 

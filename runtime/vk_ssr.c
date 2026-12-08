@@ -116,7 +116,7 @@ static int init(void) {
     VkDescriptorSetLayoutCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
                                            .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
                                            .bindingCount = 5, .pBindings = b};
-    VkPushConstantRange pr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 96};
+    VkPushConstantRange pr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 128};
     VkSamplerCreateInfo sn = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = VK_FILTER_NEAREST,
                               .minFilter = VK_FILTER_NEAREST, .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
                               .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
@@ -258,12 +258,21 @@ void vk_ssr_exec(VkExec *ex, const VkExecJob *j) {
                                                                : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
                                        .pImageInfo = infos[i]};
     float noise = vk_dlaa_resolving() ? (float)fmod((double)(S.runs % 64) * 0.6180339887, 1.0) : 0.0f;
-    float pc[24] = {j->pc[0], j->pc[1], j->pc[2], NEAR_M,
+    float pc[32] = {j->pc[0], j->pc[1], j->pc[2], NEAR_M,
                     (float)w, (float)h, 1.0f / (float)k->w, 1.0f / (float)k->h,
                     STEPS, (float)S.debug, noise, RAY_M,
-                    water ? 1.0f : 0.0f, 0.02f, water == 2 ? 0.08f : 0.25f, 12.0f,
+                    water ? 1.0f : 0.0f, 0.02f, water == 1 ? 0.65f : 0.18f, 12.0f,
                     surf ? 1.0f : 0.0f, 0.5f, 0.04f, (float)last,
-                    surf == 1 ? 0.15f : 0.0f, 0, 0, 0};
+                    surf == 1 ? 0.15f : 0.0f, water == 1 ? 0.70f : 0.0f, 0, 0};
+    // Three integer frequencies in this 256-second cycle wrap without a phase jump.
+    int64_t world_us = water == 1 ? frame_step_world_us() : -1;
+    pc[22] = world_us < 0 ? 0.0f : (float)(world_us % 256000000) / 256000000.0f;
+    memcpy(pc + 24, j->water_axes, sizeof j->water_axes);
+    const float *x = pc + 24, *z = pc + 28;
+    float xx = x[0]*x[0] + x[1]*x[1] + x[2]*x[2], zz = z[0]*z[0] + z[1]*z[1] + z[2]*z[2];
+    float xz = x[0]*z[0] + x[1]*z[1] + x[2]*z[2];
+    pc[23] = world_us >= 0 && fabsf(xx-1) < 0.02f && fabsf(zz-1) < 0.02f &&
+             fabsf(xz) < 0.02f && isfinite(x[3]) && isfinite(z[3]);
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, S.pipe);
     rec_push(vk_pipeline_push_fn(), cb, VK_PIPELINE_BIND_POINT_COMPUTE, S.layout, 0, 5, wr);
     vkCmdPushConstants(cb, S.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);

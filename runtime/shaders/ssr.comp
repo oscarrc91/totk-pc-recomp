@@ -14,7 +14,7 @@
 // The normal: from the depth (the nearer neighbour each way), which is exact on flat water and floors. Target 3's RGB is
 // read as two 12-bit octahedral coordinates (x = R | G.hi << 8, y = G.lo | B << 4, z negated); that reading is right on
 // water, where it gives the ripples and is mixed in by pc.water.z, and off by steps of an eighth on other surfaces,
-// which therefore keep the depth's normal alone.
+// which therefore keep the depth's normal alone. Water uses the tangent component to bend the reflection ray.
 // Soft surfaces (pc.blur.x > 0): the Fresnel rise at a glancing angle is damped by roughness and the colour comes from
 // the scene copy's blurred mips, blurrier the rougher the surface and the longer the ray.
 // The ray: in screen space, pc.ray.x steps that grow with distance, from the pixel to where the ray leaves the picture
@@ -32,9 +32,10 @@ layout(push_constant) uniform P {
     vec4 proj;    // projection x scale, y scale, far plane, near plane
     vec4 size;    // the scene's width and height; 1 / the copy's width and height
     vec4 ray;     // steps, debug view (1: what reflects, 2: the reflections alone), noise offset, longest ray (m)
-    vec4 water;   // strength (0: off), F0, the G-buffer normal's share (the ripples), edge fade
+    vec4 water;   // strength (0: off), F0, the gain for local water slopes, edge fade
     vec4 surf;    // strength (0: off), the smoothness surfaces reflect from, F0, the blur's last mip
-    vec4 blur;    // x: the blur's scale (0: sharp)
+    vec4 blur;    // surface blur, natural-water highlight softening, game clock phase, valid water frame
+    vec4 world_x, world_z; // inverse-view rows: dot(row, vec4(viewPosition, 1))
 } pc;
 
 ivec2 clamp_px(ivec2 q) { return clamp(q, ivec2(0), ivec2(pc.size.xy) - 1); }
@@ -63,6 +64,47 @@ vec3 gbuf_normal(vec3 c) {
 
 // interleaved gradient noise (Jimenez, "Next Generation Post Processing in Call of Duty: Advanced Warfare", 2014)
 float ign(vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }
+
+// A small spatial filter on the reflected image only. Near contacts stay legible; a longer
+// reflection on moving water spreads out. Clamp each tap to the active scene, since
+// dynamic resolution can leave unused texels in the larger work image.
+vec3 water_scene(vec2 pixel) {
+    vec2 sample_px = clamp(pixel, vec2(0.5), pc.size.xy - vec2(0.5));
+    return textureLod(scene_tex, sample_px * pc.size.zw, 0.0).rgb;
+}
+
+vec3 water_reflection_colour(vec2 pixel, float ray_pixels, float slope) {
+    float scale = pc.size.y / 1080.0;
+    float reach = smoothstep(3.0, 100.0, ray_pixels / scale);
+    float chop = smoothstep(0.025, 0.25, slope);
+    float radius = scale * (mix(0.65, 3.4, reach) + chop * mix(0.45, 1.8, reach));
+    vec2 a = radius * vec2(1.0, 0.24);
+    vec2 b = radius * vec2(-0.2, 0.8);
+    return 0.32 * water_scene(pixel) + 0.17 * (water_scene(pixel + a) + water_scene(pixel - a)
+                                            + water_scene(pixel + b) + water_scene(pixel - b));
+}
+
+bool water_pixel(ivec2 q) {
+    vec3 cls = texelFetch(class_tex, clamp_px(q), 0).rgb;
+    return abs(cls.r - 0.2) < 0.035 && cls.g <= 0.3 && cls.b <= 0.3;
+}
+
+// Reject the broad tilt of a flat material normal. Only variations within the
+// same water surface can perturb the local slope. At a shore, use the centre.
+vec3 water_normal_sample(ivec2 q, vec3 centre) {
+    return water_pixel(q) ? gbuf_normal(texelFetch(normal_tex, clamp_px(q), 0).rgb) : centre;
+}
+
+vec3 water_wave(vec3 p, vec3 dx, vec3 dy) {
+    vec2 world = vec2(dot(pc.world_x,vec4(p,1)), dot(pc.world_z,vec4(p,1)));
+    vec3 kx = vec3(1.37, -2.35, 3.93), kz = vec3(0.82, 2.12, -3.32);
+    vec3 phase = world.x * kx + world.y * kz + (6.2831853 * pc.blur.z) * vec3(59,-93,131);
+    vec2 footprint_x = vec2(dot(pc.world_x.xyz,dx),dot(pc.world_z.xyz,dx));
+    vec2 footprint_y = vec2(dot(pc.world_x.xyz,dy),dot(pc.world_z.xyz,dy));
+    vec3 footprint = max(abs(kx*footprint_x.x+kz*footprint_x.y),abs(kx*footprint_y.x+kz*footprint_y.y));
+    vec3 s = cos(phase) * vec3(0.029,0.011,0.0055) * (1.0-smoothstep(vec3(0.45),vec3(2.4),footprint));
+    return -(dot(s,kx)*pc.world_x.xyz + dot(s,kz)*pc.world_z.xyz);
+}
 
 // The reflected colour and its weight at pixel q; weight 0: nothing to mix in.
 vec4 reflection(ivec2 q, vec2 fp) {
@@ -96,7 +138,24 @@ vec4 reflection(ivec2 q, vec2 fp) {
     float cl = length(c);
     vec3 ng = cl > 1e-12 ? c / cl : -v;
     if (dot(ng, -p) < 0.0) ng = -ng;
-    vec3 n = water ? normalize(mix(ng, gbuf_normal(nt.rgb), pc.water.z)) : ng;
+    vec3 n = ng;
+    float slope = 0.0;
+    if (water) {
+        vec3 ripple = gbuf_normal(nt.rgb);
+        vec3 broad = 0.25 * (water_normal_sample(q+ivec2(4,0),ripple) + water_normal_sample(q-ivec2(4,0),ripple)
+                           + water_normal_sample(q+ivec2(0,4),ripple) + water_normal_sample(q-ivec2(0,4),ripple));
+        vec3 detail = ripple - broad;
+        vec3 tilt = detail - ng * dot(detail, ng);
+        if (pc.blur.w > 0.5) {
+            vec3 wave = water_wave(p, dx, dy);
+            tilt += wave - ng * dot(wave,ng);
+        }
+        slope = length(tilt);
+        // Glancing rays must leave the water. A facet tilted back toward the
+        // surface cannot reflect a cliff across a long strip of intervening water.
+        float gain = min(1.35*pc.water.z/(1.0+slope), 0.40*abs(dot(v,ng))/max(slope,0.0001));
+        n = normalize(ng + tilt * gain);
+    }
     vec3 r = reflect(v, n);
     float cosv = clamp(dot(-v, ng), 0.0, 1.0);
     float rough = 1.0 - clamp(gloss, 0.0, 1.0);
@@ -129,10 +188,16 @@ vec4 reflection(ivec2 q, vec2 fp) {
         t = t * t;   // denser near the pixel, where a step covers little
         vec3 s = s0 + (s1 - s0) * t;
         float rd = 1.0 / s.z;
-        if (length(s.xy - s0.xy) > 2.5) {
-            float sd = dist_at(ivec2(s.xy));
+        ivec2 at = clamp_px(ivec2(s.xy));
+        if (water ? any(notEqual(at,q)) : length(s.xy - s0.xy) > 2.5) {
+            float sd = dist_at(at);
             float thick = max(0.25, rd * 0.02) + max(rd - prev_d, 0.0);
-            if (rd > sd * 1.002 && rd < sd + thick) {
+            // Water cannot be its own opposite bank. Compare the entire depth interval
+            // crossed by this step and allow subpixel contact with actual solid geometry.
+            bool crossing = water ? rd >= sd - max(0.015, sd*0.00015) && min(rd,prev_d) <= sd + thick &&
+                                    sd > 0.0 && sd < 0.999*pc.proj.z && !water_pixel(at)
+                                  : rd > sd * 1.002 && rd < sd + thick;
+            if (crossing) {
                 hit = true, t0 = prev_t, t1 = t;
                 break;
             }
@@ -143,24 +208,70 @@ vec4 reflection(ivec2 q, vec2 fp) {
     for (int k = 0; k < 6; k++) {
         float tm = (t0 + t1) * 0.5;
         vec3 s = s0 + (s1 - s0) * tm;
-        if (1.0 / s.z > dist_at(ivec2(s.xy))) t1 = tm;
+        ivec2 at = clamp_px(ivec2(s.xy));
+        float sd = dist_at(at);
+        bool crossed = water ? !water_pixel(at) && sd > 0.0 && sd < pc.proj.z*0.999 &&
+                               1.0 / s.z >= sd - max(0.015, sd*0.00015)
+                             : 1.0 / s.z > sd;
+        if (crossed) t1 = tm;
         else t0 = tm;
     }
     vec3 h = s0 + (s1 - s0) * t1;
     vec2 hu = h.xy / pc.size.xy;
     float edge = clamp(min(min(hu.x, 1.0 - hu.x), min(hu.y, 1.0 - hu.y)) * pc.water.w, 0.0, 1.0);
-    // the colour: sharp on water, from the blurred mips on rougher surfaces (the cone's footprint at the hit)
-    float lod = water ? 0.0 : clamp(log2(1.0 + length(h.xy - s0.xy) * rough * rough * pc.blur.x), 0.0, pc.surf.w);
-    vec3 col = textureLod(scene_tex, h.xy * pc.size.zw, lod).rgb;
+    float ray_pixels = length(h.xy - s0.xy);
+    vec3 col;
+    if (water && pc.blur.y > 0.0) {
+        col = water_reflection_colour(h.xy, ray_pixels, slope);
+    } else {
+        float lod = clamp(log2(1.0 + ray_pixels * rough * rough * pc.blur.x), 0.0, pc.surf.w);
+        col = textureLod(scene_tex, h.xy * pc.size.zw, lod).rgb;
+    }
     float facing = clamp(1.0 - r.z * 2.0, 0.0, 1.0);   // a ray back toward the camera sees the unseen side: none
     float w = fres * edge * facing * (water ? pc.water.x : surf_w * pc.surf.x);
     return vec4(col, pc.ray.y == 2.0 ? 1.0 : clamp(w, 0.0, 1.0));
 }
 
+// Suppress only bright, high-frequency water outliers before adding SSR. Work in
+// linear scene colour, without history, so this cannot leave temporal trails.
+// Same-class and depth weights prevent borrowing colour from Link or the shore.
+// Flat areas and dark wave detail keep their colour; broad sunlight is retained.
+vec3 soften_water_highlights(ivec2 q, vec3 original) {
+    if (pc.blur.y<=0.0 || pc.water.x<=0.0 || pc.ray.y!=0.0) return original;
+    vec3 cls=texelFetch(class_tex,q,0).rgb;
+    if (abs(cls.r-0.2)>=0.035 || cls.g>0.3 || cls.b>0.3) return original;
+    float depth=texelFetch(lin_depth,q,0).r;
+    if (depth<=0.0 || depth>=0.999) return original;
+    float z=depth*pc.proj.z;
+    float sum=0.0, weights=0.0;
+    const vec3 luma=vec3(0.2126,0.7152,0.0722);
+    for (int y=-1;y<=1;y++) for (int x=-1;x<=1;x++) {
+        if (x==0 && y==0) continue;
+        ivec2 n=q+ivec2(x,y);
+        if (any(lessThan(n,ivec2(0))) || any(greaterThanEqual(n,ivec2(pc.size.xy)))) continue;
+        vec3 other=texelFetch(class_tex,n,0).rgb;
+        if (abs(other.r-0.2)>=0.035 || other.g>0.3 || other.b>0.3) continue;
+        float d=texelFetch(lin_depth,n,0).r;
+        if (d<=0.0 || d>=0.999) continue;
+        float delta=abs(d*pc.proj.z-z);
+        float w=(x==0 || y==0 ? 1.0:0.5)*(1.0-smoothstep(0.0,max(0.05,z*0.02),delta));
+        sum+=max(dot(texelFetch(scene_tex,n,0).rgb,luma),0.0)*w;
+        weights+=w;
+    }
+    // A narrow edge with no reliable water neighbourhood is not altered.
+    if (weights<2.0) return original;
+    float lum=max(dot(original,luma),0.0),mean=sum/weights;
+    if (lum<=1e-6) return original;
+    float threshold=mean*1.15;
+    float contrast=smoothstep(1.15,2.0,lum/max(mean,1e-6));
+    float reduced=lum-clamp(pc.blur.y,0.0,1.0)*contrast*max(lum-threshold,0.0);
+    return original*(reduced/lum);
+}
+
 void main() {
     ivec2 q = ivec2(gl_GlobalInvocationID.xy);
     if (q.x >= int(pc.size.x) || q.y >= int(pc.size.y)) return;
-    vec3 c0 = texelFetch(scene_tex, q, 0).rgb;
+    vec3 c0 = soften_water_highlights(q,texelFetch(scene_tex, q, 0).rgb);
     vec4 res = reflection(q, vec2(q) + 0.5);
     imageStore(dst, q, vec4(mix(c0, res.rgb, res.a), 1.0));
 }

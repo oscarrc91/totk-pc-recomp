@@ -74,6 +74,7 @@ typedef struct VkExecJob {
     VkExecTarget scene, depth;           // contact: the scene colour and the linear depth; DLSS: the light target to copy
                                          // (mask) or the scaling pass's target (evaluation; no tex: in place)
     VkExecTarget aux[2];                 // contact: the G-buffer's targets 0 and 3 for the reflections (vk_ssr.c)
+    float water_axes[2][4];              // inverse-view X and Z for world-space ripples
     float pc[16];                        // the march's push constants; pc[3], its strength, 0: no march
 } VkExecJob;
 
